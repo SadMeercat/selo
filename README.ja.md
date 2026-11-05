@@ -31,6 +31,12 @@ sudo dnf install ./selo-<ver>-1.x86_64.rpm   # Fedora / RHEL
 
 **macOS**
 
+Homebrew でインストールするか、dmg を手動でダウンロードします:
+
+```bash
+brew install --cask osdodo/selo/selo
+```
+
 1. dmg を開き、**Selo.app** を「アプリケーション」にドラッグします。
 2. dmg は公証されていません。初回起動で「壊れているため開けません」と表示されたら、一度だけ実行してください:
 

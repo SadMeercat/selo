@@ -31,6 +31,12 @@ sudo dnf install ./selo-<ver>-1.x86_64.rpm   # Fedora / RHEL
 
 **macOS**
 
+Install with Homebrew, or download the dmg manually:
+
+```bash
+brew install --cask osdodo/selo/selo
+```
+
 1. Open the dmg and drag **Selo.app** into Applications.
 2. The dmg is not notarized; if the first launch says "damaged", run once:
 
