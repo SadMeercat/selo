@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 // Wayland has no global pointer monitor or cursor position; this surface provides both.
 pub enum DismissEvent {
     Click,
+    Escape,
     Pointer(Point<Pixels>),
 }
 

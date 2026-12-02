@@ -1,6 +1,6 @@
 use gpui::{App, AsyncApp, Entity, QuitMode, WindowHandle, point, px};
 use selo_core::{
-    Error, OcrProvider, Region, SelectionProvider, TranslateProvider, TranslateRequest,
+    Error, Image, OcrProvider, Region, SelectionProvider, TranslateProvider, TranslateRequest,
 };
 use selo_engine::{JsOcr, JsPlugin, Loaded, load_all};
 use selo_i18n::{Key, Locale, t};
@@ -20,12 +20,14 @@ use selo_ui::{
     SettingsField, SettingsFieldKind, SettingsGroup, SettingsSave, SettingsService, SettingsView,
     prepare_overlay,
 };
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(40);
@@ -79,6 +81,7 @@ struct Selo {
     select: Option<Vec<WindowHandle<RegionSelect>>>,
     result: Option<WindowHandle<Overlay>>,
     cancel_translations: Option<Arc<AtomicBool>>,
+    live_refresh_ms: Arc<AtomicU64>,
     /// Full-display click catcher under the popup/overlay; Wayland has no global pointer monitor.
     dismiss: Option<WindowHandle<Dismiss>>,
     dismiss_tx: Sender<DismissEvent>,
@@ -96,6 +99,28 @@ struct Selo {
 enum PendingPopup {
     Translate(TranslateRequest),
     Error(String),
+}
+
+struct LiveTranslationJob {
+    text: String,
+    target: Option<String>,
+}
+
+#[derive(Default)]
+struct LiveTranslations {
+    pending: VecDeque<LiveTranslationJob>,
+    queued: HashSet<String>,
+    visible: HashSet<String>,
+    active: Option<String>,
+    results: HashMap<String, OverlayPhase>,
+}
+
+struct RegionFrame {
+    rendered: Arc<gpui::RenderImage>,
+    device_scale: f32,
+    fills: Vec<u32>,
+    paragraphs: Vec<selo_layout::Paragraph>,
+    fingerprint: u64,
 }
 
 fn main() {
@@ -177,6 +202,7 @@ fn main() {
                 select: None,
                 result: None,
                 cancel_translations: None,
+                live_refresh_ms: Arc::new(AtomicU64::new(settings.live_refresh_ms())),
                 dismiss: None,
                 dismiss_tx,
                 dismiss_events,
@@ -223,6 +249,13 @@ fn main() {
                                 app.pending_popup = None;
                                 app.dismiss_result(cx);
                                 app.dismiss_popup_on_outside(cx);
+                            }
+                            DismissEvent::Escape => {
+                                if app.cancel_translations.is_some()
+                                    && matches!(settings.live_stop(), "escape" | "both")
+                                {
+                                    app.dismiss_result(cx);
+                                }
                             }
                             DismissEvent::Pointer(position) => {
                                 at = Some((position.x.as_f32(), position.y.as_f32()));
@@ -271,7 +304,15 @@ fn main() {
                                     eprintln!("{err} (frontmost: {})", frontmost_name());
                                 }
                             }
-                            CAPTURE => app.select_region(cx),
+                            CAPTURE => {
+                                if app.cancel_translations.is_some() {
+                                    if matches!(settings.live_stop(), "capture" | "both") {
+                                        app.dismiss_result(cx);
+                                    }
+                                } else {
+                                    app.select_region(cx);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -506,6 +547,31 @@ fn settings_view_data(
                         .to_string(),
                     show_if: None,
                 },
+                choice_field(
+                    "live_refresh_ms",
+                    t(Key::LiveRefreshInterval),
+                    &settings.live_refresh_ms().to_string(),
+                    [
+                        ("500", "0.5 s"),
+                        ("1000", "1 s"),
+                        ("2000", "2 s"),
+                        ("3000", "3 s"),
+                        ("5000", "5 s"),
+                    ]
+                    .into_iter()
+                    .map(|(value, label)| (value.to_string(), label.to_string()))
+                    .collect(),
+                ),
+                choice_field(
+                    "live_stop",
+                    t(Key::LiveStopShortcut),
+                    settings.live_stop(),
+                    vec![
+                        ("escape".into(), t(Key::LiveStopEscape).into()),
+                        ("capture".into(), t(Key::LiveStopCapture).into()),
+                        ("both".into(), t(Key::LiveStopBoth).into()),
+                    ],
+                ),
             ],
         },
     ];
@@ -716,9 +782,17 @@ impl Selo {
                 "launch_at_login" => settings.set_launch_at_login(value == "true"),
                 "hotkey_translate" => settings.set_hotkey_translate(Some(value)),
                 "hotkey_capture" => settings.set_hotkey_capture(Some(value)),
+                "live_refresh_ms" => {
+                    if let Ok(value) = value.parse() {
+                        settings.set_live_refresh_ms(value);
+                    }
+                }
+                "live_stop" => settings.set_live_stop(&value),
                 _ => {}
             }
         }
+        self.live_refresh_ms
+            .store(settings.live_refresh_ms(), Ordering::Release);
         let relocalise = locale != selo_i18n::current();
         for (engine, key, secret, value) in save.values {
             if value.is_empty() {
@@ -940,66 +1014,60 @@ impl Selo {
     ) -> selo_core::Result<()> {
         cx.background_executor().timer(OVERLAY_SETTLE).await;
         let ocr = self.ocr.clone();
-        let (image, device_scale, rendered, fills, blocks, paragraphs) = cx
-            .background_executor()
-            .spawn(async move {
-                catch_unwind(AssertUnwindSafe(|| {
-                    let image = capture(region)?;
-                    let blocks = ocr.recognize(&image)?;
-                    let device_scale = image.width as f32 / region.width.max(1) as f32;
-                    let paragraphs =
-                        selo_layout::cluster_in_bounds(&blocks, (image.width, image.height));
-                    let (rendered, fills) = prepare_overlay(&image, &paragraphs)
-                        .map_err(|err| Error::Platform(err.to_string()))?;
-                    Ok::<_, Error>((image, device_scale, rendered, fills, blocks, paragraphs))
-                }))
-                .map_err(|_| Error::Platform("region OCR worker panicked".into()))?
-            })
-            .await?;
-
-        for b in &blocks {
-            println!(
-                "  line {:.0}x{:.0} {:?}",
-                b.rect.width, b.rect.height, b.text
-            );
-        }
-        for p in &paragraphs {
-            println!(
-                "  para {:.0}x{:.0} {:?}",
-                p.rect.width, p.rect.height, p.text
-            );
-        }
-        if paragraphs.is_empty() {
+        let (image, fingerprint) = capture_region_image(cx, region).await?;
+        let frame = recognize_region_frame(cx, region, image, ocr, fingerprint).await?;
+        if frame.paragraphs.is_empty() {
             return Err(Error::Ocr("no text recognised in that region".into()));
         }
         println!(
-            "ocr: region {}x{} at ({},{}), image {}x{}, {} lines → {} paragraphs",
+            "live OCR: region {}x{} at ({},{}), {} paragraphs",
             region.width,
             region.height,
             region.x,
             region.y,
-            image.width,
-            image.height,
-            blocks.len(),
-            paragraphs.len()
+            frame.paragraphs.len()
         );
 
         self.dismiss_popup(cx);
         self.dismiss_result(cx);
+        let translations = Arc::new(Mutex::new(LiveTranslations::default()));
+        let phases = queue_live_frame(&translations, &frame.paragraphs, self.target.clone());
         let (window, view) = cx
-            .update(|cx| Overlay::open(cx, region, device_scale, rendered, &fills, &paragraphs))
+            .update(|cx| {
+                Overlay::open(
+                    cx,
+                    region,
+                    frame.device_scale,
+                    frame.rendered,
+                    &frame.fills,
+                    &frame.paragraphs,
+                    &phases,
+                    true,
+                    self.dismiss_tx.clone(),
+                )
+            })
             .map_err(|err| Error::Platform(err.to_string()))?;
 
         self.result = Some(window);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_translations = Some(cancel.clone());
-        spawn_paragraphs(
+        spawn_live_translations(
             cx,
             self.engine.clone(),
-            view,
-            paragraphs,
+            view.clone(),
+            translations.clone(),
+            cancel.clone(),
+        );
+        spawn_live_refresh(
+            cx,
+            region,
+            self.ocr.clone(),
             self.target.clone(),
+            view,
+            translations,
+            self.live_refresh_ms.clone(),
             cancel,
+            frame.fingerprint,
         );
         self.sync_dismiss(cx);
         Ok(())
@@ -1050,20 +1118,123 @@ fn spawn_translation(
     .detach();
 }
 
-fn spawn_paragraphs(
+async fn capture_region_image(
+    cx: &mut AsyncApp,
+    region: Region,
+) -> selo_core::Result<(Image, u64)> {
+    cx.background_executor()
+        .spawn(async move {
+            catch_unwind(AssertUnwindSafe(|| {
+                let image = capture(region)?;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                image.png.hash(&mut hasher);
+                Ok::<_, Error>((image, hasher.finish()))
+            }))
+            .map_err(|_| Error::Platform("region capture worker panicked".into()))?
+        })
+        .await
+}
+
+async fn recognize_region_frame(
+    cx: &mut AsyncApp,
+    region: Region,
+    image: Image,
+    ocr: OcrEngine,
+    fingerprint: u64,
+) -> selo_core::Result<RegionFrame> {
+    cx.background_executor()
+        .spawn(async move {
+            catch_unwind(AssertUnwindSafe(|| {
+                let blocks = ocr.recognize(&image)?;
+                let device_scale = image.width as f32 / region.width.max(1) as f32;
+                let paragraphs =
+                    selo_layout::cluster_in_bounds(&blocks, (image.width, image.height));
+                let (rendered, fills) = prepare_overlay(&image, &paragraphs)
+                    .map_err(|err| Error::Platform(err.to_string()))?;
+                Ok::<_, Error>(RegionFrame {
+                    rendered,
+                    device_scale,
+                    fills,
+                    paragraphs,
+                    fingerprint,
+                })
+            }))
+            .map_err(|_| Error::Platform("region OCR worker panicked".into()))?
+        })
+        .await
+}
+
+fn queue_live_frame(
+    queue: &Arc<Mutex<LiveTranslations>>,
+    paragraphs: &[selo_layout::Paragraph],
+    target: Option<String>,
+) -> Vec<OverlayPhase> {
+    let mut queue = queue.lock().expect("live translation queue poisoned");
+    queue.visible = paragraphs
+        .iter()
+        .map(|paragraph| paragraph.text.clone())
+        .collect();
+    let visible = queue.visible.clone();
+    queue.pending.retain(|job| visible.contains(&job.text));
+    let active = queue.active.clone();
+    queue
+        .queued
+        .retain(|text| visible.contains(text) || active.as_ref() == Some(text));
+    queue.results.retain(|text, _| visible.contains(text));
+    paragraphs
+        .iter()
+        .map(|paragraph| {
+            if let Some(result) = queue.results.get(&paragraph.text) {
+                result.clone()
+            } else {
+                if queue.queued.insert(paragraph.text.clone()) {
+                    queue.pending.push_back(LiveTranslationJob {
+                        text: paragraph.text.clone(),
+                        target: target.clone(),
+                    });
+                }
+                OverlayPhase::Translating
+            }
+        })
+        .collect()
+}
+
+fn next_live_job(queue: &mut LiveTranslations) -> Option<LiveTranslationJob> {
+    loop {
+        match queue.pending.pop_front() {
+            Some(job) if queue.visible.contains(&job.text) => {
+                queue.active = Some(job.text.clone());
+                return Some(job);
+            }
+            Some(job) => {
+                queue.queued.remove(&job.text);
+            }
+            None => return None,
+        }
+    }
+}
+
+fn spawn_live_translations(
     cx: &mut AsyncApp,
     engine: Engine,
     view: Entity<Overlay>,
-    paragraphs: Vec<selo_layout::Paragraph>,
-    target: Option<String>,
+    queue: Arc<Mutex<LiveTranslations>>,
     cancel: Arc<AtomicBool>,
 ) {
     cx.spawn(async move |cx| {
-        for (index, paragraph) in paragraphs.into_iter().enumerate() {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            let request = TranslateRequest::with_target(paragraph.text, target.clone());
+        while !cancel.load(Ordering::Acquire) {
+            let job = {
+                let mut queue = queue.lock().expect("live translation queue poisoned");
+                next_live_job(&mut queue)
+            };
+            let Some(job) = job else {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                continue;
+            };
+            let text = job.text;
+            let request = TranslateRequest::with_target(text.clone(), job.target);
             let engine = engine.clone();
             let outcome = cx
                 .background_executor()
@@ -1076,10 +1247,111 @@ fn spawn_paragraphs(
                 Ok(text) => OverlayPhase::Done(text),
                 Err(err) => OverlayPhase::Failed(err.to_string()),
             };
-            view.update(cx, |overlay, cx| overlay.set_phase(index, phase, cx));
+            {
+                let mut queue = queue.lock().expect("live translation queue poisoned");
+                queue.active = None;
+                queue.queued.remove(&text);
+                if queue.visible.contains(&text) {
+                    queue.results.insert(text.clone(), phase.clone());
+                }
+            }
+            view.update(cx, |overlay, cx| {
+                overlay.set_phase_for_text(&text, phase, cx)
+            });
         }
     })
     .detach();
+}
+
+fn spawn_live_refresh(
+    cx: &mut AsyncApp,
+    region: Region,
+    ocr: OcrEngine,
+    target: Option<String>,
+    view: Entity<Overlay>,
+    translations: Arc<Mutex<LiveTranslations>>,
+    refresh_ms: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    mut fingerprint: u64,
+) {
+    cx.spawn(async move |cx| {
+        while !cancel.load(Ordering::Acquire) {
+            let interval = refresh_ms.load(Ordering::Acquire).max(500);
+            cx.background_executor()
+                .timer(Duration::from_millis(interval))
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            view.update(cx, |overlay, cx| overlay.set_capture_hidden(true, cx));
+            cx.background_executor().timer(OVERLAY_SETTLE).await;
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let captured = capture_region_image(cx, region).await;
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            view.update(cx, |overlay, cx| overlay.set_capture_hidden(false, cx));
+            match captured {
+                Ok((image, next_fingerprint)) if next_fingerprint != fingerprint => {
+                    let frame = match recognize_region_frame(
+                        cx,
+                        region,
+                        image,
+                        ocr.clone(),
+                        next_fingerprint,
+                    )
+                    .await
+                    {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            eprintln!("live OCR: {err}");
+                            continue;
+                        }
+                    };
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    fingerprint = frame.fingerprint;
+                    let phases = queue_live_frame(&translations, &frame.paragraphs, target.clone());
+                    view.update(cx, |overlay, cx| {
+                        overlay.update_frame(
+                            frame.rendered,
+                            frame.device_scale,
+                            &frame.paragraphs,
+                            &frame.fills,
+                            &phases,
+                            cx,
+                        )
+                    });
+                    apply_cached_live_translations(cx, &view, &translations);
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("live capture: {err}"),
+            }
+        }
+    })
+    .detach();
+}
+
+fn apply_cached_live_translations(
+    cx: &mut AsyncApp,
+    view: &Entity<Overlay>,
+    queue: &Arc<Mutex<LiveTranslations>>,
+) {
+    let results: Vec<(String, OverlayPhase)> = queue
+        .lock()
+        .expect("live translation queue poisoned")
+        .results
+        .iter()
+        .map(|(text, phase)| (text.clone(), phase.clone()))
+        .collect();
+    view.update(cx, |overlay, cx| {
+        for (text, phase) in results {
+            overlay.set_phase_for_text(&text, phase, cx);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1107,5 +1379,63 @@ mod tests {
         assert!(is_hidden(&settings, youdao));
         settings.set_added(vec!["youdao".into()]);
         assert!(!is_hidden(&settings, youdao));
+    }
+
+    #[test]
+    fn live_frames_queue_each_text_once_and_reuse_completed_translations() {
+        let queue = Arc::new(Mutex::new(LiveTranslations::default()));
+        let paragraphs = vec![paragraph("hello"), paragraph("hello")];
+
+        let phases = queue_live_frame(&queue, &paragraphs, None);
+        assert!(
+            phases
+                .iter()
+                .all(|phase| matches!(phase, OverlayPhase::Translating))
+        );
+        assert_eq!(queue.lock().unwrap().pending.len(), 1);
+
+        queue_live_frame(&queue, &paragraphs, None);
+        let mut state = queue.lock().unwrap();
+        let job = next_live_job(&mut state).unwrap();
+        assert_eq!(job.text, "hello");
+        state.active = None;
+        state.queued.remove("hello");
+        state
+            .results
+            .insert("hello".into(), OverlayPhase::Done("bonjour".into()));
+        drop(state);
+
+        let phases = queue_live_frame(&queue, &paragraphs, None);
+        assert!(
+            phases
+                .iter()
+                .all(|phase| matches!(phase, OverlayPhase::Done(text) if text == "bonjour"))
+        );
+        assert!(queue.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn live_translation_queue_discards_text_that_left_the_region() {
+        let queue = Arc::new(Mutex::new(LiveTranslations::default()));
+        queue_live_frame(&queue, &[paragraph("old")], None);
+        queue_live_frame(&queue, &[paragraph("new")], None);
+
+        let mut state = queue.lock().unwrap();
+        assert_eq!(state.pending.len(), 1);
+        assert!(!state.queued.contains("old"));
+        assert_eq!(next_live_job(&mut state).unwrap().text, "new");
+    }
+
+    fn paragraph(text: &str) -> selo_layout::Paragraph {
+        selo_layout::Paragraph {
+            rect: selo_core::Rect {
+                x: 0.,
+                y: 0.,
+                width: 20.,
+                height: 10.,
+            },
+            text: text.into(),
+            line_height: 10.,
+        }
     }
 }

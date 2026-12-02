@@ -1,7 +1,8 @@
+use crate::dismiss::DismissEvent;
 use gpui::{
-    App, Bounds, Context, Div, Entity, MouseButton, ObjectFit, Pixels, Render, RenderImage,
-    SharedString, StyledImage, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, size,
+    App, Bounds, Context, Div, Entity, KeyDownEvent, MouseButton, ObjectFit, Pixels, Render,
+    RenderImage, SharedString, StyledImage, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, size,
 };
 use raw_window_handle::HasWindowHandle;
 use selo_core::{Image, Rect, Region};
@@ -10,7 +11,7 @@ use selo_layout::Paragraph;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc::Sender};
 
 const FONT_RATIO: f32 = 0.72;
 const MIN_FONT: f32 = 9.;
@@ -23,6 +24,7 @@ const MIN_HEIGHT: f64 = 60.;
 const LIGHT_TEXT: u32 = 0xf2f2f4;
 const DARK_TEXT: u32 = 0x1b1d24;
 
+#[derive(Clone)]
 pub enum OverlayPhase {
     Translating,
     Done(String),
@@ -111,6 +113,7 @@ struct Resize {
 
 struct Block {
     rect: Rect,
+    text: String,
     line_height: f32,
     phase: OverlayPhase,
     ratio: Rc<Cell<f32>>,
@@ -132,6 +135,9 @@ pub struct Overlay {
     resizing: Option<Resize>,
     pending_fit: Rc<Cell<bool>>,
     fit_width: f32,
+    capture_hidden: bool,
+    live: bool,
+    stop_events: Sender<DismissEvent>,
 }
 
 impl Overlay {
@@ -142,14 +148,21 @@ impl Overlay {
         rendered: Arc<RenderImage>,
         fills: &[u32],
         paragraphs: &[Paragraph],
+        phases: &[OverlayPhase],
+        live: bool,
+        stop_events: Sender<DismissEvent>,
     ) -> gpui::Result<(WindowHandle<Self>, Entity<Self>)> {
         let blocks = paragraphs
             .iter()
             .enumerate()
             .map(|(index, paragraph)| Block {
                 rect: paragraph.rect,
+                text: paragraph.text.clone(),
                 line_height: paragraph.line_height,
-                phase: OverlayPhase::Translating,
+                phase: phases
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(OverlayPhase::Translating),
                 ratio: Rc::new(Cell::new(FONT_RATIO)),
                 fill: fills.get(index).copied().unwrap_or(0),
             })
@@ -164,6 +177,11 @@ impl Overlay {
             anchor: gpui::layer_shell::Anchor::TOP | gpui::layer_shell::Anchor::LEFT,
             exclusive_zone: Some(px(-1.)),
             margin: Some((px(region.y as f32), px(0.), px(0.), px(region.x as f32))),
+            keyboard_interactivity: if live {
+                gpui::layer_shell::KeyboardInteractivity::OnDemand
+            } else {
+                gpui::layer_shell::KeyboardInteractivity::None
+            },
             ..Default::default()
         });
         #[cfg(target_os = "linux")]
@@ -181,7 +199,7 @@ impl Overlay {
                 })),
                 titlebar: None,
                 kind,
-                focus: false,
+                focus: live,
                 show: true,
                 is_movable: false,
                 is_resizable: false,
@@ -201,6 +219,9 @@ impl Overlay {
                     resizing: None,
                     pending_fit: Rc::new(Cell::new(true)),
                     fit_width: 0.,
+                    capture_hidden: false,
+                    live,
+                    stop_events,
                 });
                 view = Some(entity.clone());
                 entity
@@ -218,6 +239,59 @@ impl Overlay {
             self.pending_fit.set(true);
             cx.notify();
         }
+    }
+
+    pub fn set_phase_for_text(&mut self, text: &str, phase: OverlayPhase, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for block in &mut self.blocks {
+            if block.text == text {
+                block.phase = phase.clone();
+                block.ratio.set(FONT_RATIO);
+                changed = true;
+            }
+        }
+        if changed {
+            self.pending_fit.set(true);
+            cx.notify();
+        }
+    }
+
+    pub fn set_capture_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.capture_hidden != hidden {
+            self.capture_hidden = hidden;
+            cx.notify();
+        }
+    }
+
+    pub fn update_frame(
+        &mut self,
+        rendered: Arc<RenderImage>,
+        device_scale: f32,
+        paragraphs: &[Paragraph],
+        fills: &[u32],
+        phases: &[OverlayPhase],
+        cx: &mut Context<Self>,
+    ) {
+        self.image = rendered;
+        self.device_scale = device_scale;
+        self.blocks = paragraphs
+            .iter()
+            .enumerate()
+            .map(|(index, paragraph)| Block {
+                rect: paragraph.rect,
+                text: paragraph.text.clone(),
+                line_height: paragraph.line_height,
+                phase: phases
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(OverlayPhase::Translating),
+                ratio: Rc::new(Cell::new(FONT_RATIO)),
+                fill: fills.get(index).copied().unwrap_or(0),
+            })
+            .collect();
+        self.fit_width = 0.;
+        self.pending_fit.set(true);
+        cx.notify();
     }
 
     fn begin_move(&mut self, window: &mut Window) {
@@ -421,6 +495,9 @@ fn zone(edge: Edge) -> Div {
 
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.capture_hidden {
+            return div().size_full();
+        }
         let width = window.bounds().size.width.as_f32();
         let region_width = self.region.width.max(1) as f32;
         let scale = width / region_width / self.device_scale;
@@ -453,10 +530,16 @@ impl Render for Overlay {
             })
             .collect();
 
+        let stop_events = self.stop_events.clone();
         div()
             .size_full()
             .relative()
             .overflow_hidden()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, _| {
+                if this.live && event.keystroke.key == "escape" {
+                    let _ = stop_events.send(DismissEvent::Escape);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| this.begin_move(window)),

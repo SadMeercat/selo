@@ -36,6 +36,10 @@ struct General {
     hotkey_translate: Option<String>,
     #[serde(default)]
     hotkey_capture: Option<String>,
+    #[serde(default)]
+    live_refresh_ms: Option<u64>,
+    #[serde(default)]
+    live_stop: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -140,6 +144,34 @@ impl Settings {
 
     pub fn set_hotkey_capture(&mut self, value: Option<String>) {
         self.file.general.hotkey_capture = value;
+    }
+
+    pub fn live_refresh_ms(&self) -> u64 {
+        match self.file.general.live_refresh_ms {
+            Some(value @ (500 | 1000 | 2000 | 3000 | 5000)) => value,
+            _ => 2000,
+        }
+    }
+
+    pub fn set_live_refresh_ms(&mut self, value: u64) {
+        self.file.general.live_refresh_ms = Some(match value {
+            value @ (500 | 1000 | 2000 | 3000 | 5000) => value,
+            _ => 2000,
+        });
+    }
+
+    pub fn live_stop(&self) -> &str {
+        match self.file.general.live_stop.as_deref() {
+            Some(value @ ("escape" | "capture" | "both")) => value,
+            _ => "escape",
+        }
+    }
+
+    pub fn set_live_stop(&mut self, value: &str) {
+        self.file.general.live_stop = Some(match value {
+            "capture" | "both" => value.to_string(),
+            _ => "escape".to_string(),
+        });
     }
 
     pub fn value(&self, plugin: &str, key: &str) -> Option<&str> {
@@ -260,6 +292,8 @@ type = "string"
         settings.set_value("my-gpt", "model", "gpt-4o-mini".into());
         settings.set_removed(vec!["google".into()]);
         settings.set_added(vec!["youdao".into()]);
+        settings.set_live_refresh_ms(3000);
+        settings.set_live_stop("both");
         settings.save().unwrap();
 
         let reloaded = Settings::load(&path).unwrap();
@@ -269,7 +303,21 @@ type = "string"
         assert_eq!(reloaded.value("my-gpt", "model"), Some("gpt-4o-mini"));
         assert_eq!(reloaded.removed(), ["google"]);
         assert_eq!(reloaded.added(), ["youdao"]);
+        assert_eq!(reloaded.live_refresh_ms(), 3000);
+        assert_eq!(reloaded.live_stop(), "both");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_settings_default_and_reject_unsupported_values() {
+        let mut settings = Settings::load("/nonexistent/selo/config.toml").unwrap();
+        assert_eq!(settings.live_refresh_ms(), 2000);
+        assert_eq!(settings.live_stop(), "escape");
+
+        settings.set_live_refresh_ms(900);
+        settings.set_live_stop("unknown");
+        assert_eq!(settings.live_refresh_ms(), 2000);
+        assert_eq!(settings.live_stop(), "escape");
     }
 }

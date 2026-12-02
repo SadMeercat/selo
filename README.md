@@ -5,7 +5,7 @@
 </div>
 
 - **Translate on select**: select text in any app, press the hotkey to translate
-- **Screenshot translation**: select a screen region → OCR → overlay the translation back over the original text at the OCR coordinates
+- **Live screenshot translation**: select a screen region → OCR → progressively overlay translations, then refresh them as the screen content changes
 - **Pluggable engines**: several key-free services built in, or write an ES module to plug in any translation API
 - **Local-first**: keys live in the system keychain, never written to disk in plaintext
 - **Lightweight**: ~7 MB single binary, no runtime needed; native UI, fast startup, low memory
@@ -49,9 +49,9 @@ sudo dnf install ./selo-<ver>-1.x86_64.rpm   # Fedora / RHEL
 | Hotkey | Action |
 |---|---|
 | `⌥D` · `Ctrl+Alt+D` | Translate the selected text |
-| `⌥S` · `Ctrl+Alt+S` | Select a screen region → OCR → translate (drag to select, right-click or click to cancel) |
+| `⌥S` · `Ctrl+Alt+S` | Select a screen region → live OCR and translation overlay (drag to select, right-click or click to cancel) |
 
-Tray menu → "Settings…" switches the translation service, target language, hotkeys and UI language.
+Tray menu → "Settings…" switches the translation service, target language, hotkeys and UI language. Capture settings also control the live refresh interval (2 seconds by default) and whether Escape, the capture hotkey, or either one stops live translation.
 
 ## TODO
 
