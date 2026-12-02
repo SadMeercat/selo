@@ -56,7 +56,7 @@ fn parse_tsv(tsv: &str) -> Vec<TextBlock> {
         let Ok(confidence) = cols[10].parse::<f32>() else {
             continue;
         };
-        if confidence < 0.0 {
+        if !(0.0..=100.0).contains(&confidence) {
             continue;
         }
         let key = (
@@ -64,10 +64,22 @@ fn parse_tsv(tsv: &str) -> Vec<TextBlock> {
             cols[3].parse().unwrap_or(0),
             cols[4].parse().unwrap_or(0),
         );
-        let x = cols[6].parse::<f32>().unwrap_or(0.0);
-        let y = cols[7].parse::<f32>().unwrap_or(0.0);
-        let width = cols[8].parse::<f32>().unwrap_or(0.0);
-        let height = cols[9].parse::<f32>().unwrap_or(0.0);
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            cols[6].parse::<f32>(),
+            cols[7].parse::<f32>(),
+            cols[8].parse::<f32>(),
+            cols[9].parse::<f32>(),
+        ) else {
+            continue;
+        };
+        if ![x, y, width, height].into_iter().all(f32::is_finite)
+            || x < 0.
+            || y < 0.
+            || width <= 0.
+            || height <= 0.
+        {
+            continue;
+        }
 
         if current.as_ref().is_none_or(|(line, _)| *line != key) {
             if let Some((_, line)) = current.take() {
@@ -176,5 +188,19 @@ mod tests {
     fn cjk_words_are_not_space_separated() {
         assert_eq!(join_words(&["你".into(), "好".into()]), "你好");
         assert_eq!(join_words(&["Hello".into(), "world".into()]), "Hello world");
+    }
+
+    #[test]
+    fn malformed_coordinates_and_confidence_are_discarded() {
+        let tsv = concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "5\t1\t1\t1\t1\t1\tNaN\t20\t30\t12\t96.5\tbad\n",
+            "5\t1\t1\t1\t2\t1\t10\t20\t0\t12\t96.5\tbad\n",
+            "5\t1\t1\t1\t3\t1\t10\t20\t30\t12\t101\tbad\n",
+            "5\t1\t1\t1\t4\t1\t10\t20\t30\t12\t96.5\tgood\n",
+        );
+        let blocks = parse_tsv(tsv);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "good");
     }
 }

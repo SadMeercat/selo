@@ -7,10 +7,12 @@ use selo_i18n::{Key, Locale, t};
 use selo_ocr::Ocr;
 // Only non-Wayland platforms can read the cursor directly; Linux probes it via the dismiss surface.
 #[cfg(not(target_os = "linux"))]
+use selo_platform::cursor_display;
+#[cfg(not(target_os = "linux"))]
 use selo_platform::cursor_position;
 use selo_platform::{
-    Code, Hotkeys, Modifiers, OutsideClick, PlatformSelection, Tray, capture, cursor_display,
-    frontmost_name, prompt_pick_file, set_launch_at_login,
+    Code, Hotkeys, Modifiers, OutsideClick, PlatformSelection, Tray, capture, frontmost_name,
+    prompt_pick_file, set_launch_at_login,
 };
 use selo_plugin::{ConfigType, PluginKind, Settings};
 use selo_ui::{
@@ -22,6 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -73,8 +76,9 @@ struct Selo {
     target: Option<String>,
     popup: Option<WindowHandle<Popup>>,
     region: Sender<Option<Region>>,
-    select: Option<WindowHandle<RegionSelect>>,
+    select: Option<Vec<WindowHandle<RegionSelect>>>,
     result: Option<WindowHandle<Overlay>>,
+    cancel_translations: Option<Arc<AtomicBool>>,
     /// Full-display click catcher under the popup/overlay; Wayland has no global pointer monitor.
     dismiss: Option<WindowHandle<Dismiss>>,
     dismiss_tx: Sender<DismissEvent>,
@@ -172,6 +176,7 @@ fn main() {
                 region: region_tx,
                 select: None,
                 result: None,
+                cancel_translations: None,
                 dismiss: None,
                 dismiss_tx,
                 dismiss_events,
@@ -789,14 +794,19 @@ impl Selo {
     }
 
     fn dismiss_select(&mut self, cx: &mut AsyncApp) {
-        if let Some(window) = self.select.take() {
+        if let Some(windows) = self.select.take() {
             cx.update(|cx| {
-                let _closed = window.update(cx, |_, window, _| window.remove_window());
+                for window in windows {
+                    let _closed = window.update(cx, |_, window, _| window.remove_window());
+                }
             });
         }
     }
 
     fn dismiss_result(&mut self, cx: &mut AsyncApp) {
+        if let Some(cancel) = self.cancel_translations.take() {
+            cancel.store(true, Ordering::Release);
+        }
         if let Some(window) = self.result.take() {
             cx.update(|cx| {
                 let _closed = window.update(cx, |_, window, _| window.remove_window());
@@ -892,10 +902,34 @@ impl Selo {
         self.dismiss_popup(cx);
         self.dismiss_result(cx);
         self.pending_popup = None;
-        let display = cursor_display().unwrap_or(0);
-        match cx.update(|cx| RegionSelect::open(cx, display, self.region.clone())) {
-            Ok(window) => self.select = Some(window),
-            Err(err) => eprintln!("region overlay: {err}"),
+        #[cfg(target_os = "linux")]
+        let displays = cx.update(|cx| {
+            cx.displays()
+                .into_iter()
+                .map(|display| u64::from(display.id()))
+                .collect::<Vec<_>>()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let displays = vec![cursor_display().unwrap_or(0)];
+
+        let windows = cx.update(|cx| {
+            displays
+                .into_iter()
+                .filter_map(
+                    |display| match RegionSelect::open(cx, display, self.region.clone()) {
+                        Ok(window) => Some(window),
+                        Err(err) => {
+                            eprintln!("region overlay on display {display}: {err}");
+                            None
+                        }
+                    },
+                )
+                .collect::<Vec<_>>()
+        });
+        if windows.is_empty() {
+            eprintln!("region overlay: no display could be opened");
+        } else {
+            self.select = Some(windows);
         }
     }
 
@@ -913,7 +947,8 @@ impl Selo {
                     let image = capture(region)?;
                     let blocks = ocr.recognize(&image)?;
                     let device_scale = image.width as f32 / region.width.max(1) as f32;
-                    let paragraphs = selo_layout::cluster(&blocks);
+                    let paragraphs =
+                        selo_layout::cluster_in_bounds(&blocks, (image.width, image.height));
                     let (rendered, fills) = prepare_overlay(&image, &paragraphs)
                         .map_err(|err| Error::Platform(err.to_string()))?;
                     Ok::<_, Error>((image, device_scale, rendered, fills, blocks, paragraphs))
@@ -956,12 +991,15 @@ impl Selo {
             .map_err(|err| Error::Platform(err.to_string()))?;
 
         self.result = Some(window);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_translations = Some(cancel.clone());
         spawn_paragraphs(
             cx,
             self.engine.clone(),
             view,
             paragraphs,
             self.target.clone(),
+            cancel,
         );
         self.sync_dismiss(cx);
         Ok(())
@@ -1018,15 +1056,22 @@ fn spawn_paragraphs(
     view: Entity<Overlay>,
     paragraphs: Vec<selo_layout::Paragraph>,
     target: Option<String>,
+    cancel: Arc<AtomicBool>,
 ) {
     cx.spawn(async move |cx| {
         for (index, paragraph) in paragraphs.into_iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
             let request = TranslateRequest::with_target(paragraph.text, target.clone());
             let engine = engine.clone();
             let outcome = cx
                 .background_executor()
                 .spawn(async move { engine.translate(&request) })
                 .await;
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
             let phase = match outcome {
                 Ok(text) => OverlayPhase::Done(text),
                 Err(err) => OverlayPhase::Failed(err.to_string()),

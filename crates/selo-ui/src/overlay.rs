@@ -47,18 +47,21 @@ pub(crate) fn translated_block(
     max_width: f32,
     fill: u32,
 ) -> impl IntoElement {
-    div()
+    let block = div()
         .absolute()
         .left(px(rect.x * scale))
         .top(px(rect.y * scale))
         .min_w(px(rect.width * scale))
-        .max_w(px(max_width))
+        .max_w(px(max_width.max(rect.width * scale)))
         .min_h(px(rect.height * scale))
-        .rounded_sm()
-        .bg(rgb(fill))
         .text_size(font)
-        .text_color(rgb(text_on(fill)))
-        .child(div().px_1().child(phase.body()))
+        .text_color(rgb(text_on(fill)));
+    block.when(!matches!(phase, OverlayPhase::Translating), |block| {
+        block
+            .rounded_sm()
+            .bg(rgb(fill))
+            .child(div().px_1().child(phase.body()))
+    })
 }
 
 fn text_on(fill: u32) -> u32 {
@@ -163,10 +166,15 @@ impl Overlay {
             margin: Some((px(region.y as f32), px(0.), px(0.), px(region.x as f32))),
             ..Default::default()
         });
+        #[cfg(target_os = "linux")]
+        let display_id = Some(gpui::DisplayId::new(region.display));
         #[cfg(not(target_os = "linux"))]
         let kind = WindowKind::PopUp;
+        #[cfg(not(target_os = "linux"))]
+        let display_id = None;
         let window = cx.open_window(
             WindowOptions {
+                display_id,
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(region.x as f32), px(region.y as f32)),
                     size: size(px(region.width as f32), px(region.height as f32)),
@@ -418,6 +426,10 @@ impl Render for Overlay {
         let scale = width / region_width / self.device_scale;
         let image_height = self.region.height as f32 * width / region_width;
         let busy = self.grabbing || self.resizing.is_some();
+        let translating = self
+            .blocks
+            .iter()
+            .any(|block| matches!(&block.phase, OverlayPhase::Translating));
         let pending = self.pending_fit.clone();
 
         if (width - self.fit_width).abs() > 0.5 {
@@ -510,7 +522,8 @@ impl Render for Overlay {
                             .object_fit(ObjectFit::Fill),
                     )
                     .children(self.blocks.iter().map(|block| {
-                        let max_width = (width - block.rect.x * scale).max(40.);
+                        let remaining_width = (width - block.rect.x * scale).max(40.);
+                        let max_width = remaining_width.min((block.rect.width * scale).max(40.));
                         let unit = (block.line_height * scale).max(1.);
                         let ratio = block.ratio.get().max(MIN_FONT / unit);
                         let font = px((unit * ratio).clamp(MIN_FONT, MAX_FONT));
@@ -524,6 +537,20 @@ impl Render for Overlay {
                         )
                     })),
             )
+            .when(translating, |overlay| {
+                overlay.child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .rounded_sm()
+                        .bg(rgb(0x20232b))
+                        .text_color(rgb(LIGHT_TEXT))
+                        .px_2()
+                        .py_1()
+                        .child(t(Key::Translating)),
+                )
+            })
             .children(EDGES.map(|edge| {
                 zone(edge).on_mouse_down(
                     MouseButton::Left,

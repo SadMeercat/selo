@@ -17,8 +17,8 @@ impl Output {
     pub fn logical(&self) -> (f64, f64, f64, f64) {
         let scale = self.scale.max(1) as f64;
         (
-            self.x as f64,
-            self.y as f64,
+            self.x as f64 / scale,
+            self.y as f64 / scale,
             self.width as f64 / scale,
             self.height as f64 / scale,
         )
@@ -104,5 +104,23 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
             wl_output::Event::Scale { factor } => entry.scale = factor.max(1),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_geometry_is_converted_to_logical_coordinates() {
+        let output = Output {
+            id: 1,
+            x: 1920,
+            y: 120,
+            width: 1920,
+            height: 1080,
+            scale: 2,
+        };
+        assert_eq!(output.logical(), (960., 60., 960., 540.));
     }
 }

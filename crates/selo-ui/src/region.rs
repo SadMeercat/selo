@@ -1,7 +1,9 @@
+#[cfg(not(target_os = "linux"))]
+use gpui::size;
 use gpui::{
     App, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
+    WindowKind, WindowOptions, div, point, prelude::*, px, rgb, rgba,
 };
 use selo_core::Region;
 use std::sync::mpsc::Sender;
@@ -13,8 +15,11 @@ const MIN_DRAG: f32 = 8.;
 pub struct RegionSelect {
     anchor: Option<Point<Pixels>>,
     cursor: Point<Pixels>,
+    #[cfg(not(target_os = "linux"))]
     origin: (f64, f64),
     display: u64,
+    #[cfg(target_os = "linux")]
+    display_origin: (f64, f64),
     // AppKit pushes a full-display window below the menu bar; window-local coords need the correction.
     offset: Point<Pixels>,
     done: Sender<Option<Region>>,
@@ -26,17 +31,34 @@ impl RegionSelect {
         display: u64,
         done: Sender<Option<Region>>,
     ) -> gpui::Result<WindowHandle<Self>> {
-        let origin = selo_platform::display_frame(display)
-            .map(|(x, y, _, _)| (x, y))
-            .unwrap_or_default();
-        // Wayland reports no primary display; fall back to the first output.
+        let displays = cx.displays();
+        #[cfg(target_os = "linux")]
+        let selected_display = displays
+            .iter()
+            .find(|candidate| u64::from(candidate.id()) == display);
+        #[cfg(target_os = "linux")]
+        let screen = selected_display
+            .map(|display| display.bounds().size)
+            .ok_or_else(|| gpui::private::anyhow::anyhow!("display {display} is unavailable"))?;
+        #[cfg(target_os = "linux")]
+        let display_origin = selected_display
+            .map(|display| {
+                let origin = display.bounds().origin;
+                (origin.x.as_f32() as f64, origin.y.as_f32() as f64)
+            })
+            .ok_or_else(|| gpui::private::anyhow::anyhow!("display {display} is unavailable"))?;
+        #[cfg(not(target_os = "linux"))]
         let screen = cx
             .primary_display()
-            .or_else(|| cx.displays().into_iter().next())
+            .or_else(|| displays.into_iter().next())
             .map(|display| display.bounds().size)
             .unwrap_or_else(|| size(px(1440.), px(900.)));
 
-        // Layer-shell full-screen surface: Wayland places it; a toplevel's requested origin is ignored.
+        #[cfg(not(target_os = "linux"))]
+        let origin = selo_platform::display_frame(display)
+            .map(|(x, y, _, _)| (x, y))
+            .unwrap_or_default();
+
         #[cfg(target_os = "linux")]
         let kind = WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
             namespace: "selo-region".into(),
@@ -46,11 +68,16 @@ impl RegionSelect {
             keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
             ..Default::default()
         });
+        #[cfg(target_os = "linux")]
+        let display_id = Some(gpui::DisplayId::new(display));
         #[cfg(not(target_os = "linux"))]
         let kind = WindowKind::PopUp;
+        #[cfg(not(target_os = "linux"))]
+        let display_id = None;
 
         cx.open_window(
             WindowOptions {
+                display_id,
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(0.), px(0.)),
                     size: screen,
@@ -69,8 +96,11 @@ impl RegionSelect {
                 cx.new(|_| Self {
                     anchor: None,
                     cursor: point(px(0.), px(0.)),
+                    #[cfg(not(target_os = "linux"))]
                     origin,
                     display,
+                    #[cfg(target_os = "linux")]
+                    display_origin,
                     offset: point(px(0.), px(0.)),
                     done,
                 })
@@ -95,6 +125,10 @@ impl RegionSelect {
                 width: w as u32,
                 height: h as u32,
                 display: self.display,
+                #[cfg(target_os = "linux")]
+                display_origin: Some(self.display_origin),
+                #[cfg(not(target_os = "linux"))]
+                display_origin: None,
             });
         let _ = self.done.send(region);
     }
@@ -112,7 +146,7 @@ impl Render for RegionSelect {
                     this.cursor = event.position;
                     #[cfg(target_os = "linux")]
                     {
-                        this.offset = point(px(this.origin.0 as f32), px(this.origin.1 as f32));
+                        this.offset = point(px(0.), px(0.));
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
@@ -185,8 +219,11 @@ mod tests {
         let mut select = RegionSelect {
             anchor: Some(point(px(from.0), px(from.1))),
             cursor: point(px(to.0), px(to.1)),
+            #[cfg(not(target_os = "linux"))]
             origin: (0., 0.),
             display: 7,
+            #[cfg(target_os = "linux")]
+            display_origin: (0., 0.),
             offset: point(px(offset.0), px(offset.1)),
             done,
         };

@@ -1,4 +1,5 @@
 use selo_core::{Rect, TextBlock};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct Paragraph {
@@ -8,15 +9,27 @@ pub struct Paragraph {
 }
 
 const MAX_CHARS: usize = 480;
+const MIN_CONFIDENCE: f32 = 0.1;
 const GAP: f32 = 0.9;
 /// A body line this much wider than the paragraph so far is a heading's body: do not merge.
 const HEADING_WIDEN: f32 = 1.3;
 
 pub fn cluster(blocks: &[TextBlock]) -> Vec<Paragraph> {
-    let mut sorted: Vec<&TextBlock> = blocks
-        .iter()
-        .filter(|b| !b.text.trim().is_empty())
-        .collect();
+    cluster_inner(blocks, None)
+}
+
+pub fn cluster_in_bounds(blocks: &[TextBlock], image_size: (u32, u32)) -> Vec<Paragraph> {
+    cluster_inner(blocks, Some(image_size))
+}
+
+fn cluster_inner(blocks: &[TextBlock], image_size: Option<(u32, u32)>) -> Vec<Paragraph> {
+    let mut sorted: Vec<&TextBlock> = blocks.iter().filter(|block| usable(block)).collect();
+    if let Some((width, height)) = image_size {
+        sorted.retain(|block| {
+            block.rect.x + block.rect.width <= width as f32 + 1.
+                && block.rect.y + block.rect.height <= height as f32 + 1.
+        });
+    }
     sorted.sort_by(|a, b| {
         a.rect
             .y
@@ -30,6 +43,20 @@ pub fn cluster(blocks: &[TextBlock]) -> Vec<Paragraph> {
             )
     });
 
+    let mut seen: HashMap<String, Vec<Rect>> = HashMap::new();
+    sorted.retain(|block| {
+        let text = normalize(&block.text);
+        let boxes = seen.entry(text).or_default();
+        if boxes
+            .iter()
+            .any(|rect| overlap_fraction(*rect, block.rect) >= 0.8)
+        {
+            return false;
+        }
+        boxes.push(block.rect);
+        true
+    });
+
     let mut out: Vec<Paragraph> = Vec::new();
     for block in sorted {
         match out.last_mut() {
@@ -38,6 +65,38 @@ pub fn cluster(blocks: &[TextBlock]) -> Vec<Paragraph> {
         }
     }
     out
+}
+
+fn usable(block: &TextBlock) -> bool {
+    let rect = block.rect;
+    !block.text.trim().is_empty()
+        && block.text.chars().any(char::is_alphanumeric)
+        && block.confidence.is_finite()
+        && (MIN_CONFIDENCE..=1.).contains(&block.confidence)
+        && [rect.x, rect.y, rect.width, rect.height]
+            .into_iter()
+            .all(f32::is_finite)
+        && rect.x >= 0.
+        && rect.y >= 0.
+        && rect.width > 0.
+        && rect.height > 0.
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn overlap_fraction(a: Rect, b: Rect) -> f32 {
+    let width = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+    let height = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    if width <= 0. || height <= 0. {
+        return 0.;
+    }
+    let intersection = width * height;
+    intersection / (a.width * a.height).min(b.width * b.height)
 }
 
 impl Paragraph {
@@ -236,6 +295,46 @@ mod tests {
         assert_eq!(paragraphs.len(), 2);
         assert_eq!(paragraphs[0].text, "left");
         assert_eq!(paragraphs[1].text, "right");
+    }
+
+    #[test]
+    fn duplicate_overlapping_ocr_blocks_are_translated_once() {
+        let blocks = [
+            line(10., 10., 100., 20., "Repeated text"),
+            line(11., 10., 99., 20., " repeated   TEXT "),
+            line(200., 10., 100., 20., "Repeated text"),
+        ];
+        let paragraphs = cluster(&blocks);
+        assert_eq!(paragraphs.len(), 2);
+    }
+
+    #[test]
+    fn empty_invalid_and_low_confidence_blocks_are_ignored() {
+        let mut malformed = line(-1., 10., 100., 20., "bad position");
+        let mut uncertain = line(10., 40., 100., 20., "unreliable");
+        uncertain.confidence = 0.05;
+        let mut no_text = line(10., 70., 100., 20., "   ");
+        no_text.confidence = 0.;
+        let paragraphs = cluster(&[
+            malformed.clone(),
+            uncertain,
+            no_text,
+            line(10., 100., 100., 20., "good"),
+        ]);
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(paragraphs[0].text, "good");
+
+        malformed.rect.width = f32::NAN;
+        assert!(cluster(&[malformed]).is_empty());
+    }
+
+    #[test]
+    fn image_bounds_reject_ocr_boxes_outside_the_captured_region() {
+        let inside = line(10., 10., 30., 10., "inside");
+        let outside = line(90., 10., 30., 10., "outside");
+        let paragraphs = cluster_in_bounds(&[inside, outside], (100, 100));
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(paragraphs[0].text, "inside");
     }
 
     #[test]

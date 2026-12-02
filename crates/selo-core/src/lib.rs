@@ -21,6 +21,8 @@ pub struct Region {
     pub height: u32,
     /// Platform display id; `0` means unspecified, treated as the primary display.
     pub display: u64,
+    /// Stable Wayland output origin in logical desktop coordinates, independent of client IDs.
+    pub display_origin: Option<(f64, f64)>,
 }
 
 pub struct Image {
