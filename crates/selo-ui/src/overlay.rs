@@ -1,8 +1,7 @@
-use crate::dismiss::DismissEvent;
 use gpui::{
-    App, Bounds, Context, Div, Entity, KeyDownEvent, MouseButton, ObjectFit, Pixels, Render,
-    RenderImage, SharedString, StyledImage, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, size,
+    App, Bounds, Context, Div, Entity, MouseButton, ObjectFit, Pixels, Render, RenderImage,
+    SharedString, StyledImage, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, size,
 };
 use raw_window_handle::HasWindowHandle;
 use selo_core::{Image, Rect, Region};
@@ -11,7 +10,7 @@ use selo_layout::Paragraph;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::Arc;
 
 const FONT_RATIO: f32 = 0.72;
 const MIN_FONT: f32 = 9.;
@@ -136,8 +135,6 @@ pub struct Overlay {
     pending_fit: Rc<Cell<bool>>,
     fit_width: f32,
     capture_hidden: bool,
-    live: bool,
-    stop_events: Sender<DismissEvent>,
 }
 
 impl Overlay {
@@ -149,8 +146,6 @@ impl Overlay {
         fills: &[u32],
         paragraphs: &[Paragraph],
         phases: &[OverlayPhase],
-        live: bool,
-        stop_events: Sender<DismissEvent>,
     ) -> gpui::Result<(WindowHandle<Self>, Entity<Self>)> {
         let blocks = paragraphs
             .iter()
@@ -177,11 +172,7 @@ impl Overlay {
             anchor: gpui::layer_shell::Anchor::TOP | gpui::layer_shell::Anchor::LEFT,
             exclusive_zone: Some(px(-1.)),
             margin: Some((px(region.y as f32), px(0.), px(0.), px(region.x as f32))),
-            keyboard_interactivity: if live {
-                gpui::layer_shell::KeyboardInteractivity::OnDemand
-            } else {
-                gpui::layer_shell::KeyboardInteractivity::None
-            },
+            keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
             ..Default::default()
         });
         #[cfg(target_os = "linux")]
@@ -199,7 +190,7 @@ impl Overlay {
                 })),
                 titlebar: None,
                 kind,
-                focus: live,
+                focus: false,
                 show: true,
                 is_movable: false,
                 is_resizable: false,
@@ -207,7 +198,11 @@ impl Overlay {
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
-            |_, cx| {
+            |window, cx| {
+                #[cfg(target_os = "linux")]
+                {
+                    window.set_input_region(Some(&[]));
+                }
                 let entity = cx.new(|_| Self {
                     image: rendered,
                     region,
@@ -220,8 +215,6 @@ impl Overlay {
                     pending_fit: Rc::new(Cell::new(true)),
                     fit_width: 0.,
                     capture_hidden: false,
-                    live,
-                    stop_events,
                 });
                 view = Some(entity.clone());
                 entity
@@ -530,16 +523,10 @@ impl Render for Overlay {
             })
             .collect();
 
-        let stop_events = self.stop_events.clone();
         div()
             .size_full()
             .relative()
             .overflow_hidden()
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, _| {
-                if this.live && event.keystroke.key == "escape" {
-                    let _ = stop_events.send(DismissEvent::Escape);
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| this.begin_move(window)),

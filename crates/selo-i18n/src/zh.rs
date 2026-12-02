@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "开机自启",
         Key::TranslateHotkey => "翻译热键",
         Key::CaptureHotkey => "截图热键",
+        Key::LiveTranslations => "启用实时翻译",
         Key::LiveRefreshInterval => "实时翻译刷新间隔",
         Key::LiveStopShortcut => "停止实时翻译的按键",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "退出 Selo",
         Key::HotkeyTranslateDesc => "翻译选中的文本",
         Key::HotkeyCaptureDesc => "框选屏幕区域并翻译",
+        Key::HotkeyStopLiveDesc => "停止区域实时翻译",
         Key::PluginFileFilter => "JavaScript 插件",
         Key::AllFilesFilter => "所有文件",
     }

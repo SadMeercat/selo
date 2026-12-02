@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "Запускать при входе",
         Key::TranslateHotkey => "Горячая клавиша перевода",
         Key::CaptureHotkey => "Горячая клавиша снимка",
+        Key::LiveTranslations => "Включить live-перевод",
         Key::LiveRefreshInterval => "Частота обновления live-перевода",
         Key::LiveStopShortcut => "Останавливать live-перевод клавишей",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "Выйти из Selo",
         Key::HotkeyTranslateDesc => "Перевести выделенный текст",
         Key::HotkeyCaptureDesc => "Выбрать область экрана для перевода",
+        Key::HotkeyStopLiveDesc => "Остановить live-перевод области",
         Key::PluginFileFilter => "Плагин JavaScript",
         Key::AllFilesFilter => "Все файлы",
     }

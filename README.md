@@ -51,7 +51,7 @@ sudo dnf install ./selo-<ver>-1.x86_64.rpm   # Fedora / RHEL
 | `⌥D` · `Ctrl+Alt+D` | Translate the selected text |
 | `⌥S` · `Ctrl+Alt+S` | Select a screen region → live OCR and translation overlay (drag to select, right-click or click to cancel) |
 
-Tray menu → "Settings…" switches the translation service, target language, hotkeys and UI language. Capture settings also control the live refresh interval (2 seconds by default) and whether Escape, the capture hotkey, or either one stops live translation.
+Tray menu → "Settings…" switches the translation service, target language, hotkeys and UI language. Capture settings let you enable live translation (on by default), set its refresh interval, and choose whether Escape, the capture hotkey, or either one stops it. On Wayland, the region overlay passes pointer input through so the underlying page remains usable.
 
 ## TODO
 

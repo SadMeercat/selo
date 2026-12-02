@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "로그인 시 실행",
         Key::TranslateHotkey => "번역 단축키",
         Key::CaptureHotkey => "캡처 단축키",
+        Key::LiveTranslations => "실시간 번역 사용",
         Key::LiveRefreshInterval => "실시간 번역 새로 고침 간격",
         Key::LiveStopShortcut => "실시간 번역 중지 키",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "Selo 종료",
         Key::HotkeyTranslateDesc => "선택한 텍스트 번역",
         Key::HotkeyCaptureDesc => "화면 영역을 선택하여 번역",
+        Key::HotkeyStopLiveDesc => "영역 실시간 번역 중지",
         Key::PluginFileFilter => "JavaScript 플러그인",
         Key::AllFilesFilter => "모든 파일",
     }

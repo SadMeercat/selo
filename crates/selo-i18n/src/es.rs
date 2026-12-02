@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "Iniciar al entrar",
         Key::TranslateHotkey => "Atajo de traducción",
         Key::CaptureHotkey => "Atajo de captura",
+        Key::LiveTranslations => "Activar traducciones en vivo",
         Key::LiveRefreshInterval => "Actualización de la traducción en vivo",
         Key::LiveStopShortcut => "Detener la traducción en vivo con",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "Salir de Selo",
         Key::HotkeyTranslateDesc => "Traducir el texto seleccionado",
         Key::HotkeyCaptureDesc => "Seleccionar una zona de la pantalla para traducir",
+        Key::HotkeyStopLiveDesc => "Detener la traducción en vivo de la región",
         Key::PluginFileFilter => "Complemento JavaScript",
         Key::AllFilesFilter => "Todos los archivos",
     }

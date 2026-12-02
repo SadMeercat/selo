@@ -28,7 +28,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(40);
 /// ponytail: fixed delay for the compositor to drop the overlay before the shot; a frozen-image capture would remove the race.
@@ -36,6 +36,7 @@ const OVERLAY_SETTLE: Duration = Duration::from_millis(120);
 
 const TRANSLATE: usize = 0;
 const CAPTURE: usize = 1;
+const STOP_LIVE: usize = 2;
 /// KDE won't take `Alt+letter` globally; `Ctrl+Alt+letter` is the free family there.
 #[cfg(target_os = "linux")]
 const HOTKEYS: [(Modifiers, Code); 2] = [
@@ -81,6 +82,7 @@ struct Selo {
     select: Option<Vec<WindowHandle<RegionSelect>>>,
     result: Option<WindowHandle<Overlay>>,
     cancel_translations: Option<Arc<AtomicBool>>,
+    live_mode_active: bool,
     live_refresh_ms: Arc<AtomicU64>,
     /// Full-display click catcher under the popup/overlay; Wayland has no global pointer monitor.
     dismiss: Option<WindowHandle<Dismiss>>,
@@ -104,6 +106,7 @@ enum PendingPopup {
 struct LiveTranslationJob {
     text: String,
     target: Option<String>,
+    rate_limit_retries: u8,
 }
 
 #[derive(Default)]
@@ -202,6 +205,7 @@ fn main() {
                 select: None,
                 result: None,
                 cancel_translations: None,
+                live_mode_active: false,
                 live_refresh_ms: Arc::new(AtomicU64::new(settings.live_refresh_ms())),
                 dismiss: None,
                 dismiss_tx,
@@ -225,6 +229,7 @@ fn main() {
 
             cx.spawn(async move |cx| {
                 let mut hotkeys = hotkeys;
+                let mut stop_hotkey_active = false;
                 loop {
                     cx.background_executor().timer(POLL).await;
 
@@ -250,13 +255,6 @@ fn main() {
                                 app.dismiss_result(cx);
                                 app.dismiss_popup_on_outside(cx);
                             }
-                            DismissEvent::Escape => {
-                                if app.cancel_translations.is_some()
-                                    && matches!(settings.live_stop(), "escape" | "both")
-                                {
-                                    app.dismiss_result(cx);
-                                }
-                            }
                             DismissEvent::Pointer(position) => {
                                 at = Some((position.x.as_f32(), position.y.as_f32()));
                             }
@@ -274,9 +272,10 @@ fn main() {
                     if let Ok(region) = regions.try_recv() {
                         app.dismiss_select(cx);
                         if let Some(region) = region
-                            && let Err(err) = app.translate_region(cx, region).await
+                            && let Err(err) =
+                                app.translate_region(cx, region, settings.live_enabled()).await
                         {
-                            eprintln!("{err}");
+                            eprintln!("region translation failed: {err}");
                             app.show_error(cx, err);
                         }
                     }
@@ -297,6 +296,15 @@ fn main() {
                     if drained(&app.reopen_requests) {
                         app.open_settings(cx, &settings, &plugins);
                     }
+                    let should_bind_stop = app.result.is_some()
+                        && (!app.live_mode_active
+                            || matches!(settings.live_stop(), "escape" | "both"));
+                    if should_bind_stop != stop_hotkey_active {
+                        if let Err(err) = hotkeys.set_live_active(should_bind_stop) {
+                            eprintln!("live stop shortcut: {err}");
+                        }
+                        stop_hotkey_active = should_bind_stop;
+                    }
                     for press in hotkeys.drain_presses() {
                         match press {
                             TRANSLATE => {
@@ -305,7 +313,7 @@ fn main() {
                                 }
                             }
                             CAPTURE => {
-                                if app.cancel_translations.is_some() {
+                                if app.live_mode_active {
                                     if matches!(settings.live_stop(), "capture" | "both") {
                                         app.dismiss_result(cx);
                                     }
@@ -313,6 +321,7 @@ fn main() {
                                     app.select_region(cx);
                                 }
                             }
+                            STOP_LIVE if app.result.is_some() => app.dismiss_result(cx),
                             _ => {}
                         }
                     }
@@ -545,6 +554,13 @@ fn settings_view_data(
                         .hotkey_capture()
                         .unwrap_or(DEFAULT_HOTKEY_CAPTURE)
                         .to_string(),
+                    show_if: None,
+                },
+                SettingsField {
+                    key: "live_enabled".to_string(),
+                    label: t(Key::LiveTranslations).to_string(),
+                    kind: SettingsFieldKind::Toggle,
+                    value: settings.live_enabled().to_string(),
                     show_if: None,
                 },
                 choice_field(
@@ -788,6 +804,7 @@ impl Selo {
                     }
                 }
                 "live_stop" => settings.set_live_stop(&value),
+                "live_enabled" => settings.set_live_enabled(value == "true"),
                 _ => {}
             }
         }
@@ -886,6 +903,7 @@ impl Selo {
                 let _closed = window.update(cx, |_, window, _| window.remove_window());
             });
         }
+        self.live_mode_active = false;
         self.sync_dismiss(cx);
     }
 
@@ -893,8 +911,7 @@ impl Selo {
         if !cfg!(target_os = "linux") {
             return;
         }
-        let wanted = self.result.is_some()
-            || self.pending_popup.is_some()
+        let wanted = self.pending_popup.is_some()
             || (self.popup.is_some() && !self.popup_pinned(cx));
         match (wanted, self.dismiss) {
             (true, None) => {
@@ -1011,6 +1028,7 @@ impl Selo {
         &mut self,
         cx: &mut AsyncApp,
         region: Region,
+        live_enabled: bool,
     ) -> selo_core::Result<()> {
         cx.background_executor().timer(OVERLAY_SETTLE).await;
         let ocr = self.ocr.clone();
@@ -1042,13 +1060,12 @@ impl Selo {
                     &frame.fills,
                     &frame.paragraphs,
                     &phases,
-                    true,
-                    self.dismiss_tx.clone(),
                 )
             })
             .map_err(|err| Error::Platform(err.to_string()))?;
 
         self.result = Some(window);
+        self.live_mode_active = live_enabled;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_translations = Some(cancel.clone());
         spawn_live_translations(
@@ -1058,17 +1075,19 @@ impl Selo {
             translations.clone(),
             cancel.clone(),
         );
-        spawn_live_refresh(
-            cx,
-            region,
-            self.ocr.clone(),
-            self.target.clone(),
-            view,
-            translations,
-            self.live_refresh_ms.clone(),
-            cancel,
-            frame.fingerprint,
-        );
+        if live_enabled {
+            spawn_live_refresh(
+                cx,
+                region,
+                self.ocr.clone(),
+                self.target.clone(),
+                view,
+                translations,
+                self.live_refresh_ms.clone(),
+                cancel,
+                frame.fingerprint,
+            );
+        }
         self.sync_dismiss(cx);
         Ok(())
     }
@@ -1191,6 +1210,7 @@ fn queue_live_frame(
                     queue.pending.push_back(LiveTranslationJob {
                         text: paragraph.text.clone(),
                         target: target.clone(),
+                        rate_limit_retries: 0,
                     });
                 }
                 OverlayPhase::Translating
@@ -1222,6 +1242,8 @@ fn spawn_live_translations(
     cancel: Arc<AtomicBool>,
 ) {
     cx.spawn(async move |cx| {
+        let min_request_interval = Duration::from_secs(1);
+        let mut next_request_at = Instant::now();
         while !cancel.load(Ordering::Acquire) {
             let job = {
                 let mut queue = queue.lock().expect("live translation queue poisoned");
@@ -1233,19 +1255,77 @@ fn spawn_live_translations(
                     .await;
                 continue;
             };
+            let wait = next_request_at.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
             let text = job.text;
-            let request = TranslateRequest::with_target(text.clone(), job.target);
+            let request = TranslateRequest::with_target(text.clone(), job.target.clone());
             let engine = engine.clone();
             let outcome = cx
                 .background_executor()
                 .spawn(async move { engine.translate(&request) })
                 .await;
+            next_request_at = Instant::now() + min_request_interval;
             if cancel.load(Ordering::Acquire) {
                 break;
             }
+            if let Err(err) = &outcome
+                && is_rate_limited(err)
+            {
+                let retry_delay = if job.rate_limit_retries == 0 {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(15)
+                };
+                let mut queue = queue.lock().expect("live translation queue poisoned");
+                queue.active = None;
+                if job.rate_limit_retries == 0 && queue.visible.contains(&text) {
+                    eprintln!(
+                        "translation rate limited: {err}; retrying in {} seconds",
+                        retry_delay.as_secs()
+                    );
+                    queue.pending.push_front(LiveTranslationJob {
+                        text,
+                        target: job.target,
+                        rate_limit_retries: 1,
+                    });
+                    drop(queue);
+                    cx.background_executor().timer(retry_delay).await;
+                    continue;
+                }
+                queue.queued.remove(&text);
+                if queue.visible.contains(&text) {
+                    queue
+                        .results
+                        .insert(text.clone(), OverlayPhase::Failed(err.to_string()));
+                }
+                drop(queue);
+                view.update(cx, |overlay, cx| {
+                    overlay.set_phase_for_text(
+                        &text,
+                        OverlayPhase::Failed(err.to_string()),
+                        cx,
+                    )
+                });
+                let reason = if job.rate_limit_retries == 0 {
+                    "text is no longer visible"
+                } else {
+                    "retry exhausted"
+                };
+                eprintln!("translation rate limit ({reason}): {err}");
+                cx.background_executor().timer(retry_delay).await;
+                continue;
+            }
             let phase = match outcome {
                 Ok(text) => OverlayPhase::Done(text),
-                Err(err) => OverlayPhase::Failed(err.to_string()),
+                Err(err) => {
+                    eprintln!("translation request failed: {err}");
+                    OverlayPhase::Failed(err.to_string())
+                }
             };
             {
                 let mut queue = queue.lock().expect("live translation queue poisoned");
@@ -1261,6 +1341,10 @@ fn spawn_live_translations(
         }
     })
     .detach();
+}
+
+fn is_rate_limited(error: &Error) -> bool {
+    matches!(error, Error::Translate(message) if message.contains("HTTP 429"))
 }
 
 fn spawn_live_refresh(
@@ -1424,6 +1508,13 @@ mod tests {
         assert_eq!(state.pending.len(), 1);
         assert!(!state.queued.contains("old"));
         assert_eq!(next_live_job(&mut state).unwrap().text, "new");
+    }
+
+    #[test]
+    fn only_plugin_http_429_errors_are_rate_limited() {
+        assert!(is_rate_limited(&Error::Translate("plugin: HTTP 429".into())));
+        assert!(!is_rate_limited(&Error::Translate("plugin: HTTP 500".into())));
+        assert!(!is_rate_limited(&Error::Platform("plugin: HTTP 429".into())));
     }
 
     fn paragraph(text: &str) -> selo_layout::Paragraph {

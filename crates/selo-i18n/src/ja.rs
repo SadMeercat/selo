@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "ログイン時に起動",
         Key::TranslateHotkey => "翻訳ホットキー",
         Key::CaptureHotkey => "スクリーンショットのホットキー",
+        Key::LiveTranslations => "ライブ翻訳を有効にする",
         Key::LiveRefreshInterval => "ライブ翻訳の更新間隔",
         Key::LiveStopShortcut => "ライブ翻訳を停止するキー",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "Selo を終了",
         Key::HotkeyTranslateDesc => "選択したテキストを翻訳",
         Key::HotkeyCaptureDesc => "画面領域を選択して翻訳",
+        Key::HotkeyStopLiveDesc => "領域のライブ翻訳を停止",
         Key::PluginFileFilter => "JavaScript プラグイン",
         Key::AllFilesFilter => "すべてのファイル",
     }

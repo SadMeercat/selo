@@ -39,6 +39,8 @@ struct General {
     #[serde(default)]
     live_refresh_ms: Option<u64>,
     #[serde(default)]
+    live_enabled: Option<bool>,
+    #[serde(default)]
     live_stop: Option<String>,
 }
 
@@ -158,6 +160,14 @@ impl Settings {
             value @ (500 | 1000 | 2000 | 3000 | 5000) => value,
             _ => 2000,
         });
+    }
+
+    pub fn live_enabled(&self) -> bool {
+        self.file.general.live_enabled.unwrap_or(true)
+    }
+
+    pub fn set_live_enabled(&mut self, value: bool) {
+        self.file.general.live_enabled = Some(value);
     }
 
     pub fn live_stop(&self) -> &str {
@@ -293,6 +303,7 @@ type = "string"
         settings.set_removed(vec!["google".into()]);
         settings.set_added(vec!["youdao".into()]);
         settings.set_live_refresh_ms(3000);
+        settings.set_live_enabled(false);
         settings.set_live_stop("both");
         settings.save().unwrap();
 
@@ -304,6 +315,7 @@ type = "string"
         assert_eq!(reloaded.removed(), ["google"]);
         assert_eq!(reloaded.added(), ["youdao"]);
         assert_eq!(reloaded.live_refresh_ms(), 3000);
+        assert!(!reloaded.live_enabled());
         assert_eq!(reloaded.live_stop(), "both");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -313,6 +325,7 @@ type = "string"
     fn live_settings_default_and_reject_unsupported_values() {
         let mut settings = Settings::load("/nonexistent/selo/config.toml").unwrap();
         assert_eq!(settings.live_refresh_ms(), 2000);
+        assert!(settings.live_enabled());
         assert_eq!(settings.live_stop(), "escape");
 
         settings.set_live_refresh_ms(900);

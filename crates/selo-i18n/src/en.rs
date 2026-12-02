@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "Launch at login",
         Key::TranslateHotkey => "Translate hotkey",
         Key::CaptureHotkey => "Capture hotkey",
+        Key::LiveTranslations => "Enable live translations",
         Key::LiveRefreshInterval => "Live translation refresh",
         Key::LiveStopShortcut => "Stop live translation with",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "Quit Selo",
         Key::HotkeyTranslateDesc => "Translate the selected text",
         Key::HotkeyCaptureDesc => "Select a screen region to translate",
+        Key::HotkeyStopLiveDesc => "Stop live region translation",
         Key::PluginFileFilter => "JavaScript plugin",
         Key::AllFilesFilter => "All files",
     }

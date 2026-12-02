@@ -8,6 +8,7 @@ mod platform {
         manager: GlobalHotKeyManager,
         bindings: Vec<(Modifiers, Code)>,
         ids: Vec<u32>,
+        stop_id: Option<u32>,
     }
 
     impl Hotkeys {
@@ -26,6 +27,7 @@ mod platform {
                 manager,
                 bindings: bindings.to_vec(),
                 ids,
+                stop_id: None,
             })
         }
 
@@ -43,13 +45,32 @@ mod platform {
             Ok(())
         }
 
+        pub fn set_live_active(&mut self, active: bool) -> Result<()> {
+            if active == self.stop_id.is_some() {
+                return Ok(());
+            }
+            let hotkey = HotKey::new(None, Code::Escape);
+            if active {
+                self.manager
+                    .register(hotkey)
+                    .map_err(|err| Error::Platform(err.to_string()))?;
+                self.stop_id = Some(hotkey.id());
+            } else {
+                let _ = self.manager.unregister(hotkey);
+                self.stop_id = None;
+            }
+            Ok(())
+        }
+
         pub fn drain_presses(&self) -> Vec<usize> {
             let mut pressed = Vec::new();
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-                if event.state == HotKeyState::Pressed
-                    && let Some(index) = self.ids.iter().position(|&id| id == event.id)
-                {
-                    pressed.push(index);
+                if event.state == HotKeyState::Pressed {
+                    if let Some(index) = self.ids.iter().position(|&id| id == event.id) {
+                        pressed.push(index);
+                    } else if self.stop_id == Some(event.id) {
+                        pressed.push(2);
+                    }
                 }
             }
             pressed
@@ -69,12 +90,16 @@ mod platform {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::thread::{self, JoinHandle};
 
-    const IDS: [&str; 2] = ["translate", "capture"];
+    const IDS: [&str; 3] = ["translate", "capture", "stop_live"];
 
     enum Command {
         Rebind {
             index: usize,
             binding: (Modifiers, Code),
+            done: Sender<Result<()>>,
+        },
+        SetLiveActive {
+            active: bool,
             done: Sender<Result<()>>,
         },
         Stop,
@@ -86,6 +111,7 @@ mod platform {
         bindings: Vec<(Modifiers, Code)>,
         commands: UnboundedSender<Command>,
         presses: Receiver<usize>,
+        live_active: bool,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -111,6 +137,7 @@ mod platform {
                 bindings: bindings.to_vec(),
                 commands,
                 presses: press_rx,
+                live_active: false,
                 thread: Some(thread),
             })
         }
@@ -131,6 +158,21 @@ mod platform {
                 .recv()
                 .map_err(|_| Error::Platform("hotkey thread exited".into()))??;
             self.bindings[index] = binding;
+            Ok(())
+        }
+
+        pub fn set_live_active(&mut self, active: bool) -> Result<()> {
+            if self.live_active == active {
+                return Ok(());
+            }
+            let (done, result) = channel();
+            self.commands
+                .unbounded_send(Command::SetLiveActive { active, done })
+                .map_err(|_| Error::Platform("hotkey thread exited".into()))?;
+            result
+                .recv()
+                .map_err(|_| Error::Platform("hotkey thread exited".into()))??;
+            self.live_active = active;
             Ok(())
         }
 
@@ -177,6 +219,7 @@ mod platform {
                 }
             };
             let mut current = initial;
+            let mut live_session = None;
             if let Err(err) = bind(&proxy, &session, &current).await {
                 let _ = ready.send(Err(err));
                 return;
@@ -203,6 +246,41 @@ mod platform {
                             }
                             let result = bind(&proxy, &session, &current).await;
                             let _ = done.send(result);
+                        }
+                        Command::SetLiveActive { active, done } => {
+                            let result = if active {
+                                if live_session.is_some() {
+                                    Ok(())
+                                } else {
+                                    match proxy.create_session(Default::default()).await {
+                                        Ok(new_session) => {
+                                            match bind_live_stop(&proxy, &new_session).await {
+                                                Ok(()) => {
+                                                    live_session = Some(new_session);
+                                                    Ok(())
+                                                }
+                                                Err(err) => {
+                                                    let _ = new_session.close().await;
+                                                    Err(err)
+                                                }
+                                            }
+                                        }
+                                        Err(err) => Err(Error::Platform(err.to_string())),
+                                    }
+                                }
+                            } else if let Some(old_session) = live_session.take() {
+                                old_session
+                                    .close()
+                                    .await
+                                    .map_err(|err| Error::Platform(err.to_string()))
+                            } else {
+                                Ok(())
+                            };
+                            if result.is_ok() {
+                                let _ = done.send(Ok(()));
+                            } else if let Err(err) = result {
+                                let _ = done.send(Err(err));
+                            }
                         }
                     }
                 }
@@ -244,10 +322,26 @@ mod platform {
         Ok(())
     }
 
+    async fn bind_live_stop(
+        proxy: &GlobalShortcuts,
+        session: &Session<GlobalShortcuts>,
+    ) -> Result<()> {
+        let shortcut = NewShortcut::new(IDS[2], description(2)).preferred_trigger("Escape");
+        let request = proxy
+            .bind_shortcuts(session, &[shortcut], None, Default::default())
+            .await
+            .map_err(|err| Error::Platform(err.to_string()))?;
+        request
+            .response()
+            .map_err(|err| Error::Platform(err.to_string()))?;
+        Ok(())
+    }
+
     fn description(index: usize) -> &'static str {
         match index {
             0 => t(Key::HotkeyTranslateDesc),
-            _ => t(Key::HotkeyCaptureDesc),
+            1 => t(Key::HotkeyCaptureDesc),
+            _ => t(Key::HotkeyStopLiveDesc),
         }
     }
 
@@ -305,6 +399,10 @@ mod platform {
             binding: (Modifiers, Code),
             done: Sender<Result<()>>,
         },
+        SetLiveActive {
+            active: bool,
+            done: Sender<Result<()>>,
+        },
         Stop,
     }
 
@@ -312,6 +410,7 @@ mod platform {
         bindings: Vec<(Modifiers, Code)>,
         commands: Sender<Command>,
         presses: Receiver<usize>,
+        stop_id: Option<u32>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -336,6 +435,7 @@ mod platform {
                 bindings: bindings.to_vec(),
                 commands,
                 presses: press_rx,
+                stop_id: None,
                 thread: Some(thread),
             })
         }
@@ -356,6 +456,21 @@ mod platform {
                 .recv()
                 .map_err(|_| Error::Platform("hotkey thread exited".into()))??;
             self.bindings[index] = binding;
+            Ok(())
+        }
+
+        pub fn set_live_active(&mut self, active: bool) -> Result<()> {
+            if active == self.stop_id.is_some() {
+                return Ok(());
+            }
+            let (done, result) = channel();
+            self.commands
+                .send(Command::SetLiveActive { active, done })
+                .map_err(|_| Error::Platform("hotkey thread exited".into()))?;
+            result
+                .recv()
+                .map_err(|_| Error::Platform("hotkey thread exited".into()))??;
+            self.stop_id = active.then(|| HotKey::new(None, Code::Escape).id());
             Ok(())
         }
 
@@ -397,6 +512,7 @@ mod platform {
         }
         let _ = ready.send(Ok(()));
         let mut current = bindings;
+        let mut stop_id = None;
         loop {
             while let Ok(command) = commands.try_recv() {
                 match command {
@@ -421,6 +537,26 @@ mod platform {
                         })();
                         let _ = done.send(result);
                     }
+                    Command::SetLiveActive { active, done } => {
+                        let result = if active {
+                            let hotkey = HotKey::new(None, Code::Escape);
+                            manager
+                                .register(hotkey)
+                                .map(|()| ())
+                                .map_err(|err| Error::Platform(err.to_string()))
+                        } else {
+                            if stop_id.is_some() {
+                                let _ = manager.unregister(HotKey::new(None, Code::Escape));
+                            }
+                            Ok(())
+                        };
+                        if result.is_ok() {
+                            stop_id = active.then(|| HotKey::new(None, Code::Escape).id());
+                            let _ = done.send(result);
+                        } else if let Err(err) = result {
+                            let _ = done.send(Err(err));
+                        }
+                    }
                 }
             }
             let mut message = MSG::default();
@@ -436,6 +572,8 @@ mod platform {
                 {
                     eprintln!("hotkey: id={} index={index}", event.id);
                     let _ = presses.send(index);
+                } else if stop_id == Some(event.id) && event.state == HotKeyState::Pressed {
+                    let _ = presses.send(2);
                 }
             }
             thread::sleep(Duration::from_millis(2));

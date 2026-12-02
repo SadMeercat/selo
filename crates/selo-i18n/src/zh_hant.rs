@@ -31,6 +31,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::LaunchAtLogin => "開機時啟動",
         Key::TranslateHotkey => "翻譯快速鍵",
         Key::CaptureHotkey => "截圖快速鍵",
+        Key::LiveTranslations => "啟用即時翻譯",
         Key::LiveRefreshInterval => "即時翻譯更新間隔",
         Key::LiveStopShortcut => "停止即時翻譯的按鍵",
         Key::LiveStopEscape => "Escape",
@@ -41,6 +42,7 @@ pub(super) fn tr(key: Key) -> &'static str {
         Key::TrayQuit => "結束 Selo",
         Key::HotkeyTranslateDesc => "翻譯選取的文字",
         Key::HotkeyCaptureDesc => "框選螢幕區域並翻譯",
+        Key::HotkeyStopLiveDesc => "停止區域即時翻譯",
         Key::PluginFileFilter => "JavaScript 外掛",
         Key::AllFilesFilter => "所有檔案",
     }

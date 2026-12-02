@@ -147,6 +147,7 @@ pub enum Key {
     LaunchAtLogin,
     TranslateHotkey,
     CaptureHotkey,
+    LiveTranslations,
     LiveRefreshInterval,
     LiveStopShortcut,
     LiveStopEscape,
@@ -157,6 +158,7 @@ pub enum Key {
     TrayQuit,
     HotkeyTranslateDesc,
     HotkeyCaptureDesc,
+    HotkeyStopLiveDesc,
     PluginFileFilter,
     AllFilesFilter,
 }
